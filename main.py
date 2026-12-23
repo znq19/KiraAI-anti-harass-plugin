@@ -374,7 +374,8 @@ class AntiHarassPlugin(BasePlugin):
             if self.harass.is_blocked(sid, _uid, time.time()):
                 logger.debug(f"[AntiHarass] 拉黑拦截: {sid} 用户 {_uid} 的消息不进 LLM")
                 try:
-                    event.discard(True)
+                    if not event.discard(True):
+                        event.stop()
                 except Exception:
                     event.discard()
                 return
@@ -387,7 +388,8 @@ class AntiHarassPlugin(BasePlugin):
                self.harass.is_ignored(sid, _uid, "poke", time.time()):
                 logger.debug(f"[AntiHarass] poke屏蔽拦截: {sid} 用户 {_uid} 的戳一戳不进 LLM")
                 try:
-                    event.discard(True)
+                    if not event.discard(True):
+                        event.stop()
                 except Exception:
                     event.discard()
                 return
@@ -419,7 +421,11 @@ class AntiHarassPlugin(BasePlugin):
                 _chain = list(getattr(getattr(event, "message", None), "chain", None) or [])
                 if not _chain:
                     logger.debug(f"[AntiHarass] 空通知事件忽略(无内容): {event.session.sid}")
-                    event.discard()
+                    try:
+                        if not event.discard(True):
+                            event.stop()
+                    except Exception:
+                        event.discard()
                     return
         except Exception:
             pass
