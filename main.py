@@ -781,6 +781,12 @@ class AntiHarassPlugin(BasePlugin):
             sid = str(event.session.sid)
         except Exception:
             sid = str(getattr(event, "sid", ""))
+        if action not in ("block", "unblock", "list"):
+            return f"未知 action: {action}"
+        if block_type not in ("poke", "all"):
+            return "block_type 仅支持 poke / all"
+        if target_type not in ("user", "session", "all"):
+            return f"未知 target_type: {target_type}"
         if action == "list":
             return self.harass.list_ignored(sid)
         if action == "unblock":
@@ -793,6 +799,8 @@ class AntiHarassPlugin(BasePlugin):
                 result = f"已解除会话 {sid} 的屏蔽（{n} 条）" if n else "未找到该会话的屏蔽"
                 logger.info(f"[AntiHarass] 解除屏蔽(工具): session {sid} {block_type} → {result}")
                 return result
+            if not str(target_id or "").strip():
+                return "请提供 target_id"
             result = self.harass.unblock(sid, target_id, block_type)
             logger.info(f"[AntiHarass] 解除屏蔽(工具): {target_type} {target_id} {block_type} → {result}")
             return result
@@ -814,6 +822,8 @@ class AntiHarassPlugin(BasePlugin):
             result = self.harass.apply_ignore(sid, "*", block_type, duration)
             logger.info(f"[AntiHarass] 屏蔽(工具): session {sid} {block_type} {duration}s → {result}")
             return result
+        if not str(target_id or "").strip():
+            return "请提供 target_id"
         result = self.harass.apply_ignore(sid, target_id, block_type, duration)
         logger.info(f"[AntiHarass] 屏蔽(工具): user {target_id} {block_type} {duration}s → {result}")
         return result
