@@ -1,4 +1,4 @@
-# KiraAI_anti_harass_plugin/防骚扰 v1.1.3
+# KiraAI_anti_harass_plugin/防骚扰 v1.1.4
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_anti_harass_plugin)
 
@@ -14,7 +14,7 @@
 
 - **与 s/z 新版本互斥**：s/z 新版本内置了同等的骚扰感知能力并接管，因此**不要**同时安装本插件与 s/z 新版本，否则会冲突。
 - **适用场景**：如果你用的是**旧版** s/z（不含骚扰感知），或想单独给其他聊天插件补上防骚扰能力，就装本插件。
-- 若同时安装，s/z 新版本 `initialize` 时会检测到本插件已加载并提示停用、由聊天插件接管。
+- 若同时安装，s/z 新版本会检测到本插件并自动停用接管；本插件检测到 S/Z 新版已启用时也会自动待命/停用（任意加载顺序与热启用均互斥）。
 
 ---
 
@@ -62,7 +62,7 @@ bot 可主动调用 `manage_ignore` 工具管理屏蔽名单，无需等通知�
 | **list** | 查看当前屏蔽列表 |
 
 ```json
-manage_ignore(action="block", target_type="user", target_id="123456", block_type="at", duration=300)
+manage_ignore(action="block", target_type="user", target_id="123456", block_type="all", duration=300)
 ```
 
 ---
@@ -90,12 +90,19 @@ manage_ignore(action="block", target_type="user", target_id="123456", block_type
 
 ## 📝 版本信息
 
-- 当前版本：v1.1.3
+- 当前版本：v1.1.4
 - 兼容 KiraAI：v2.29.6+
 - 作者：znq19
 
 <details>
 <summary>更新日志</summary>
+
+### v1.1.4
+- **兼容 KiraAI 3.5.2**：`<ignore>` 标签改为 root 注册（根级与 `<msg>` 内两种写法均可执行；此前根级写法会被框架忽略导致屏蔽不生效）；`on_llm_response` 正确设置 `_RESP_SID` contextvar，跨会话 ignore 定位在真实并发回复下生效（回退只允许唯一存活候选，不再依赖会被覆盖的 `_last_ignore_sid`）。
+- **与 S/Z 新版聊天插件互斥修复**：改用 `PluginManager.list_plugins()/is_plugin_enabled()` 正确识别 `sustained-chat` / `default-chat（z）`；检测到 S/Z 已启用时自动待命并延后停用，新增 `ON_LOADED` 复查与钩子待命守卫，热启用/加载顺序无关，避免重复检测/重复屏蔽。
+- **内存/性能**：`is_blocked` 改 O(1) 字典查找；`HarassDetector.prune()` 接入定时回收（过期屏蔽 + 7 天无活动计数/最近触发者），`_ignore_ctx` 定期清理并上限 512；`notify_unblock` 到期通知真正生效（按会话合并、跳过全局通配）。
+- **白名单**：额外信号（user_msgs/session_msgs/bot_speech）同样豁免白名单；`is_ignored`/`is_blocked` 白名单一致。
+- **其它**：`on_message_sent` 不再统计失败发送（`result.ok=False`）；持久化原子写（临时文件 + `os.replace`）并校验坏数据；阈值/窗口/时长配置钳制非法值；schema 补齐四类信号的累计范围（`*_scope`）配置。
 
 ### v1.1.3
 - **修复 `_last_ignore_sid` 跨会话竞态**：改为 sid 维度记录（`_ignore_ctx: sid→过期时间`，300s 有效）+ 响应会话上下文变量（contextvars）；ignore tag 消费时上下文 sid 优先、唯一存活条目回退，多会话并发回复不再把屏蔽打到错误会话（`_last_ignore_sid` 兼容保留）

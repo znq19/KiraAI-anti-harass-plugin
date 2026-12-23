@@ -152,6 +152,46 @@
         "type": "integer",
         "name": "私聊-会话消息阈值",
         "default": 20
+      },
+      "poke_scope": {
+        "type": "select",
+        "name": "戳一戳累计范围",
+        "default": "per_user",
+        "options": [
+          "per_user",
+          "all"
+        ],
+        "hint": "per_user=按用户分别累计；all=按会话累计（不区分用户）"
+      },
+      "at_scope": {
+        "type": "select",
+        "name": "at累计范围",
+        "default": "per_user",
+        "options": [
+          "per_user",
+          "all"
+        ],
+        "hint": "per_user=按用户分别累计；all=按会话累计（不区分用户）"
+      },
+      "keyword_scope": {
+        "type": "select",
+        "name": "关键词累计范围",
+        "default": "per_user",
+        "options": [
+          "per_user",
+          "all"
+        ],
+        "hint": "per_user=按用户分别累计；all=按会话累计（不区分用户）"
+      },
+      "reply_scope": {
+        "type": "select",
+        "name": "引用唤醒累计范围",
+        "default": "per_user",
+        "options": [
+          "per_user",
+          "all"
+        ],
+        "hint": "per_user=按用户分别累计；all=按会话累计（不区分用户）"
       }
     }
   },

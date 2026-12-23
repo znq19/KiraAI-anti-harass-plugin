@@ -199,3 +199,82 @@ def test_real_poke_notice_still_counted():
     )
     asyncio.run(plugin.handle_msg(ev))
     assert len(plugin.harass._counts["s1"]["poke"]) == 1
+
+# ---- v1.1.4 回归 ----
+
+def test_on_llm_response_sets_contextvar():
+    plugin = make_plugin()
+    async def _go():
+        await plugin.on_llm_response(
+            SimpleNamespace(sid="S1"),
+            SimpleNamespace(tool_calls=None),
+        )
+        return plugin_main._RESP_SID.get()
+    assert asyncio.run(_go()) == "S1"
+
+def test_on_message_sent_skips_failed():
+    plugin = make_plugin()
+    plugin.detect_bot_speech = True
+    plugin.bot_speech_threshold = 2
+    ev = SimpleNamespace(session=SimpleNamespace(sid="S1"))
+    asyncio.run(plugin.on_message_sent(ev, None, SimpleNamespace(ok=False)))
+    assert len(plugin._extra_counts.get("S1", {}).get("bot_speech", [])) == 0
+    asyncio.run(plugin.on_message_sent(ev, None, SimpleNamespace(ok=True)))
+    assert len(plugin._extra_counts["S1"]["bot_speech"]) == 1
+
+def test_prune_returns_expired():
+    det = HarassDetector({}, None)
+    det.apply_ignore("s1", "u1", "at", 60)
+    det._ignored[("s1", "u1", "at")] = time.time() - 1
+    expired = det.prune()
+    assert ("s1", "u1", "at") in expired
+    assert not det.is_ignored("s1", "u1", "at", time.time())
+
+def test_whitelist_exempts_extra_signals():
+    ctx = SimpleNamespace(get_plugin_data_dir=lambda: tempfile.mkdtemp())
+    cfg = {
+        "section_detect": {"detect_user_msgs": True},
+        "section_thresholds": {"user_msgs_threshold": 1, "user_msgs_window_seconds": 60},
+        "section_harass_scope": {"harass_whitelist_users": ["u1"]},
+    }
+    plugin = AntiHarassPlugin(ctx, cfg)
+    asyncio.run(plugin.handle_msg(make_event(uid="u1")))
+    assert "user_msgs" not in plugin._extra_counts.get("s1", {})
+    # 非白名单用户仍正常统计
+    asyncio.run(plugin.handle_msg(make_event(uid="u2", mid="m2")))
+    assert "user_msgs" in plugin._extra_counts.get("s1", {})
+
+def test_notice_uses_registered_ignore_tag():
+    det = HarassDetector({"section_at": {"enabled": True, "threshold": 1, "window_seconds": 60}}, None)
+    notice = det.check("s1", "at", "u1", time.time())
+    assert notice and "<ignore>" in notice and "at_ignore" not in notice
+    assert "user:u1|type:at" in notice
+    det2 = HarassDetector({"section_poke": {"enabled": True, "threshold": 1, "window_seconds": 60}}, None)
+    notice2 = det2.check("s1", "poke", "u1", time.time())
+    assert notice2 and "<ignore>" in notice2 and "poke_ignore" not in notice2
+    assert "type:poke" in notice2
+
+def test_handle_ignore_bare_user_only_blocks_recent():
+    plugin = make_plugin()
+    plugin.harass._last_trigger_user_map[("S1", "at")] = "u1"
+    plugin._ignore_ctx["S1"] = time.time() + 300
+    token = plugin_main._RESP_SID.set("S1")
+    try:
+        asyncio.run(plugin.handle_ignore("user|duration:60"))
+    finally:
+        plugin_main._RESP_SID.reset(token)
+    now = time.time()
+    assert plugin.harass.is_blocked("S1", "u1", now)
+    assert not plugin.harass.is_blocked("S1", "u2", now)
+
+def test_mutual_exclusion_detects_sz():
+    class PM:
+        def __init__(self):
+            self.infos = [SimpleNamespace(plugin_id="sustained-chat", name="Sustained Chat"),
+                          SimpleNamespace(plugin_id="other", name="Other")]
+        def list_plugins(self): return self.infos
+        def is_plugin_enabled(self, pid): return pid == "sustained-chat"
+    ctx = SimpleNamespace(get_plugin_data_dir=lambda: tempfile.mkdtemp(), plugin_mgr=PM())
+    plugin = AntiHarassPlugin(ctx, {})
+    active = asyncio.run(plugin._active_sz_chat_ids())
+    assert active == ["sustained-chat"]

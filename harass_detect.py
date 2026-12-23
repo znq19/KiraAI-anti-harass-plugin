@@ -12,8 +12,6 @@ import time
 from collections import defaultdict, deque
 from typing import Optional
 
-from core.plugin import logger
-
 # 核心信号（频率检测类）与额外信号（bot 发言/单用户消息/会话消息）；
 # ALL_KINDS 为 "all" 展开的统一全集（apply_ignore/unblock/ignore tag 三处必须一致）
 CORE_KINDS = ("poke", "at", "keyword", "reply")
@@ -54,8 +52,8 @@ class HarassDetector:
         # 额外信号独立配置（user_msgs/bot_speech/session_msgs 不再兜落 poke 配置）
         self._extra_conf = {
             "allow_bot_duration": bool(cfg.get("extra_allow_bot_duration", True)),
-            "max_duration": _safe_int(cfg.get("extra_max_duration"), 300),
-            "default_duration": _safe_int(cfg.get("extra_default_duration"), 180),
+            "max_duration": max(0, _safe_int(cfg.get("extra_max_duration"), 300)),
+            "default_duration": max(1, _safe_int(cfg.get("extra_default_duration"), 180)),
         }
         # 作用域/白名单（全局，所有类型共用）：
         # scope_sessions 非空时仅对这些会话检测（空=全部）；白名单命中不检测
@@ -116,22 +114,32 @@ class HarassDetector:
         return self._build_notice(kind, user_id, n, conf)
 
     def _build_notice(self, kind: str, user_id: str, n: int, conf: dict) -> str:
-        tag = {"poke": "poke_ignore", "at": "at_ignore",
-               "keyword": "kw_ignore", "reply": "reply_ignore"}[kind]
+        # 本插件只注册 <ignore> 标签（无 at_ignore/kw_ignore/reply_ignore/poke_ignore）；
+        # 用 type 指定信号类型（poke 只挡戳一戳，at/keyword/reply 按拉黑语义）。
         dur = conf["default_duration"]
         max_dur = conf["max_duration"] if conf["allow_bot_duration"] else dur
         dur_txt = f" (max {max_dur}s)" if conf["allow_bot_duration"] and max_dur > dur else ""
         return (
             f"[System: User {user_id} {kind} you {n} times in {int(conf['window'])}s. "
-            f"Reply with <{tag}>user|duration:{dur}</{tag}> to ignore this user, "
-            f"<{tag}>all|duration:{dur}</{tag}> to ignore everyone, "
-            f"or <{tag}>none</{tag}> to do nothing. "
+            f"Reply with <ignore>user:{user_id}|type:{kind}|duration:{dur}</ignore> to ignore this user, "
+            f"<ignore>all|type:{kind}|duration:{dur}</ignore> to ignore everyone, "
+            f"or <ignore>none</ignore> to do nothing. "
             f"Ignore lasts {dur}s by default{dur_txt}.]"
         )
 
     # ---- 屏蔽 ----
 
+    def is_whitelisted(self, sid: str, user_id: Optional[str] = None) -> bool:
+        """白名单豁免：用户或会话在白名单中则不做任何检测/屏蔽。"""
+        if sid in self._whitelist_sessions or sid == "*" and "*" in self._whitelist_sessions:
+            return True
+        if user_id is not None and user_id in self._whitelist_users:
+            return True
+        return False
+
     def is_ignored(self, sid: str, user_id: str, kind: str, now: float) -> bool:
+        if user_id is not None and self.is_whitelisted(sid, user_id):
+            return False
         # 全局屏蔽（所有会话所有用户）
         if self._ignored.get(("*", "*", kind), 0.0) > now:
             return True
@@ -146,25 +154,20 @@ class HarassDetector:
     def is_blocked(self, sid: str, user_id: str, now: float) -> bool:
         """拉黑语义：该用户/会话是否有「非 poke」的未过期屏蔽（含全局/会话级）。
 
-        与 is_ignored 的区别：is_ignored 按 kind 精确匹配（检测跳过用）；
-        is_blocked 不看 kind——只要该用户/会话被屏蔽过（无论 poke/at/keyword/
-        reply 还是额外信号），其消息就完全不进 LLM（宿主 handle_msg 入口调用）。
-
+        O(1) 字典查找（按 2×2×(ALL_KINDS-1) 键组合检查），避免每消息全表扫描。
         白名单豁免：harass_whitelist_users / harass_whitelist_sessions 中的用户/会话
         不受任何屏蔽影响（消息照常进入 LLM）。
         """
-        # 白名单豁免（先于屏蔽检查）
-        if user_id in self._whitelist_users or sid in self._whitelist_sessions:
+        if self.is_whitelisted(sid, user_id):
             return False
-        for (s, uid, kind), until in self._ignored.items():
-            if until <= now:
-                continue
-            if kind == "poke":
-                # poke 屏蔽只挡戳一戳（通知事件），不拉黑普通消息
-                continue
-            if s == "*" or s == sid:
-                if uid == "*" or uid == user_id:
-                    return True
+        for s in ("*", sid):
+            for uid in ("*", user_id):
+                for kind in ALL_KINDS:
+                    if kind == "poke":
+                        # poke 屏蔽只挡戳一戳（通知事件），不拉黑普通消息
+                        continue
+                    if self._ignored.get((s, uid, kind), 0.0) > now:
+                        return True
         return False
 
     def apply_ignore(self, sid: str, user_id: str, kind: str, duration: int) -> str:
@@ -244,6 +247,21 @@ class HarassDetector:
         return ""
 
     def _last_trigger_user(self, sid: str, kind: str) -> Optional[str]:
+        if kind == "all":
+            best_uid, best_ts = None, -1.0
+            for _k, _dq in (self._counts.get(sid) or {}).items():
+                try:
+                    for _ts, _u in _dq:
+                        if _ts > best_ts:
+                            best_ts, best_uid = _ts, _u
+                except Exception:
+                    continue
+            if best_uid:
+                return best_uid
+            for (_s, _k), _u in reversed(list(self._last_trigger_user_map.items())):
+                if _s == sid:
+                    return _u
+            return None
         # 优先用达阈值时记录的最近触发者（窗口已清空，deque 里可能没有）
         uid = self._last_trigger_user_map.get((sid, kind))
         if uid:
@@ -295,7 +313,8 @@ class HarassDetector:
                 rows.append(f"{scope} {kind} 剩余 {remain}")
         return "当前屏蔽: " + ("; ".join(rows) if rows else "无")
 
-    def prune(self) -> None:
+    def prune(self) -> list:
+        """清理过期屏蔽与 7 天无活动计数；返回本次过期的 (sid, uid, kind) 列表。"""
         now = time.time()
         expired = [k for k, v in self._ignored.items() if v <= now]
         for key in expired:
@@ -312,3 +331,4 @@ class HarassDetector:
                 self._counts.pop(sid, None)
                 for key in [k for k in self._last_trigger_user_map if k[0] == sid]:
                     self._last_trigger_user_map.pop(key, None)
+        return expired
