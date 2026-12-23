@@ -36,6 +36,7 @@ from harass_detect import HarassDetector, ALL_KINDS, EXTRA_KINDS, _safe_int, _sa
 
 # 响应会话上下文（ignore tag 处理器定位本次回复所属会话，防 _last_ignore_sid 跨会话竞态）
 _RESP_SID: contextvars.ContextVar = contextvars.ContextVar("anti_harass_resp_sid", default=None)
+_SELF_PLUGIN_ID = "anti-harass"
 
 
 class AntiHarassPlugin(BasePlugin):
@@ -57,6 +58,9 @@ class AntiHarassPlugin(BasePlugin):
         # ignore tag 会话定位：sid -> 过期时间戳（替代单一 _last_ignore_sid，防跨会话竞态）
         self._last_ignore_sid: Optional[str] = None  # 兼容保留
         self._ignore_ctx: dict[str, float] = {}
+        # S/Z 新版聊天插件已内置同款防骚扰：检测到其启用时本插件待命/自动停用
+        self._standby = False
+        self._standdown_task: Optional[asyncio.Task] = None
 
     def _load_config(self, cfg: dict) -> None:
         # schema 是 section 结构（section_detect/section_thresholds/section_ignore）
@@ -72,24 +76,24 @@ class AntiHarassPlugin(BasePlugin):
         self.dm_detect_user_msgs = bool(detect.get("dm_detect_user_msgs", False))
         self.dm_detect_session_msgs = bool(detect.get("dm_detect_session_msgs", False))
         self.waking_words = detect.get("waking_words", [])
-        self.bot_speech_window = _safe_float(th.get("bot_speech_window_seconds"), 300)
-        self.bot_speech_threshold = _safe_int(th.get("bot_speech_threshold"), 10)
-        self.user_msgs_window = _safe_float(th.get("user_msgs_window_seconds"), 60)
-        self.user_msgs_threshold = _safe_int(th.get("user_msgs_threshold"), 10)
-        self.session_msgs_window = _safe_float(th.get("session_msgs_window_seconds"), 60)
-        self.session_msgs_threshold = _safe_int(th.get("session_msgs_threshold"), 20)
+        self.bot_speech_window = max(1.0, _safe_float(th.get("bot_speech_window_seconds"), 300))
+        self.bot_speech_threshold = max(1, _safe_int(th.get("bot_speech_threshold"), 10))
+        self.user_msgs_window = max(1.0, _safe_float(th.get("user_msgs_window_seconds"), 60))
+        self.user_msgs_threshold = max(1, _safe_int(th.get("user_msgs_threshold"), 10))
+        self.session_msgs_window = max(1.0, _safe_float(th.get("session_msgs_window_seconds"), 60))
+        self.session_msgs_threshold = max(1, _safe_int(th.get("session_msgs_threshold"), 20))
         # 私聊额外信号独立参数（与群聊分离）
-        self.dm_user_msgs_window = _safe_float(th.get("dm_user_msgs_window_seconds"), 60)
-        self.dm_user_msgs_threshold = _safe_int(th.get("dm_user_msgs_threshold"), 10)
-        self.dm_session_msgs_window = _safe_float(th.get("dm_session_msgs_window_seconds"), 60)
-        self.dm_session_msgs_threshold = _safe_int(th.get("dm_session_msgs_threshold"), 20)
-        self.default_ignore_duration = _safe_int(ig.get("default_ignore_duration"), 180)
+        self.dm_user_msgs_window = max(1.0, _safe_float(th.get("dm_user_msgs_window_seconds"), 60))
+        self.dm_user_msgs_threshold = max(1, _safe_int(th.get("dm_user_msgs_threshold"), 10))
+        self.dm_session_msgs_window = max(1.0, _safe_float(th.get("dm_session_msgs_window_seconds"), 60))
+        self.dm_session_msgs_threshold = max(1, _safe_int(th.get("dm_session_msgs_threshold"), 20))
+        self.default_ignore_duration = max(1, _safe_int(ig.get("default_ignore_duration"), 180))
         # 额外信号默认屏蔽时长（独立于 default_ignore_duration：额外信号通知建议的 duration）
-        self.extra_default_duration = _safe_int(ig.get("extra_default_duration"), 180)
+        self.extra_default_duration = max(1, _safe_int(ig.get("extra_default_duration"), 180))
         self.extra_allow_bot_duration = bool(ig.get("extra_allow_bot_duration", True))
-        self.extra_max_duration = _safe_int(ig.get("extra_max_duration"), 300)
-        self.fixed_duration = _safe_int(ig.get("fixed_duration"), 0)
-        self.max_duration = _safe_int(ig.get("max_duration"), 0)
+        self.extra_max_duration = max(0, _safe_int(ig.get("extra_max_duration"), 300))
+        self.fixed_duration = max(0, _safe_int(ig.get("fixed_duration"), 0))
+        self.max_duration = max(0, _safe_int(ig.get("max_duration"), 0))
         self.notify_unblock = bool(ig.get("notify_unblock", True))
         self.persist = bool(ig.get("persist", True))
         # 主动屏蔽工具开关（manage_ignore）：关闭后 bot 不再能主动屏蔽骚扰
@@ -119,35 +123,104 @@ class AntiHarassPlugin(BasePlugin):
         self._harass_cfg["harass_whitelist_users"] = self.harass_whitelist_users
         self._harass_cfg["harass_whitelist_sessions"] = self.harass_whitelist_sessions
 
+    @staticmethod
+    def _safe_plugin_enabled(pm, pid):
+        try:
+            en = pm.is_plugin_enabled(pid)
+            if asyncio.iscoroutine(en):
+                return en
+            return bool(en)
+        except Exception:
+            return False
+
+    async def _active_sz_chat_ids(self) -> list:
+        """检测当前启用的 S/Z 新版聊天插件（内置同款防骚扰，需互斥）。"""
+        try:
+            pm = getattr(self.ctx, "plugin_mgr", None) or getattr(self.ctx, "plugin_manager", None)
+            if pm is None:
+                return []
+            infos = pm.list_plugins() if hasattr(pm, "list_plugins") else []
+            found = []
+            for info in (infos or []):
+                pid = str(getattr(info, "plugin_id", "") or getattr(info, "id", "") or "")
+                name = str(getattr(info, "name", "") or getattr(info, "display_name", "") or "")
+                if not pid:
+                    continue
+                key = (pid + " " + name).lower()
+                if pid.lower() == _SELF_PLUGIN_ID:
+                    continue
+                if any(x in key for x in ("sustained-chat", "sustained_chat",
+                                          "default-chat（z）", "default-chat(z)", "default_chat_z")):
+                    en = pm.is_plugin_enabled(pid)
+                    if asyncio.iscoroutine(en):
+                        en = await en
+                    if en:
+                        found.append(pid)
+            return found
+        except Exception:
+            return []
+
+    async def _deferred_standdown(self):
+        """延后到 init_plugin 完成组件注册后，再由框架正常停用本插件。"""
+        try:
+            await asyncio.sleep(0)
+            if not self._standby:
+                return
+            pm = getattr(self.ctx, "plugin_mgr", None) or getattr(self.ctx, "plugin_manager", None)
+            if pm is not None and hasattr(pm, "set_plugin_enabled"):
+                await pm.set_plugin_enabled(_SELF_PLUGIN_ID, False)
+        except Exception:
+            pass
+
+    @on.loaded(priority=Priority.HIGH)
+    async def _on_loaded_conflict_check(self, *_):
+        if self._standby:
+            return
+        active = await self._active_sz_chat_ids()
+        if not active:
+            return
+        self._standby = True
+        logger.warning(
+            f"[AntiHarass] 检测到 S/Z 新版聊天插件已启用（{', '.join(active)}）："
+            "其已内置同款防骚扰，本插件自动待命/停用以免重复处理"
+        )
+        try:
+            pm = getattr(self.ctx, "plugin_mgr", None) or getattr(self.ctx, "plugin_manager", None)
+            if pm is not None and hasattr(pm, "set_plugin_enabled"):
+                await pm.set_plugin_enabled(_SELF_PLUGIN_ID, False)
+        except Exception:
+            pass
+
     async def initialize(self):
         self.data_dir = self.ctx.get_plugin_data_dir()
+        # 互斥：S/Z 新版聊天插件已启用时无需本插件（旧版 S/Z 或不含防骚扰的聊天插件场景才使用本插件）
+        active = await self._active_sz_chat_ids()
+        if active:
+            self._standby = True
+            logger.warning(
+                f"[AntiHarass] 检测到 S/Z 新版聊天插件已启用（{', '.join(active)}）："
+                "其已内置同款防骚扰，本插件自动停用以免重复处理"
+            )
+            try:
+                self._standdown_task = asyncio.create_task(self._deferred_standdown())
+            except Exception:
+                pass
+            return
         if self.persist:
             self._persist_path = os.path.join(self.data_dir, "ignore_list.json")
             self._load_persist()
             self._persist_task = asyncio.create_task(self._persist_loop())
-        # 额外信号计数回收（7 天闲置清理）
+        # 额外信号计数回收 + 过期屏蔽清理/到期通知
         self._prune_task = asyncio.create_task(self._prune_loop())
-        # 共存提示：s/z 新版聊天插件已内置同款防骚扰，同时启用会重复处理
-        try:
-            plugins = getattr(self, "_plugins", None)
-            if not plugins:
-                mgr = getattr(self.ctx, "plugin_mgr", None) or getattr(self.ctx, "plugin_manager", None)
-                plugins = getattr(mgr, "plugins", None) if mgr is not None else getattr(self.ctx, "plugins", None)
-            if isinstance(plugins, dict):
-                plugins = list(plugins.values())
-            for p in (plugins or []):
-                info = getattr(p, "plugin_info", None)
-                name = str(getattr(info, "name", "") or getattr(info, "plugin_id", "")
-                           or getattr(p, "name", "") or getattr(p, "plugin_id", "") or "")
-                enabled = bool(getattr(p, "enabled", True))
-                if enabled and ("sustained_chat" in name or "Default-Chat-Z" in name):
-                    logger.warning("[AntiHarass] 检测到 S/Z 版聊天插件已启用：S/Z 版插件已内置同款防骚扰，建议只启用其一避免重复处理")
-                    break
-        except Exception:
-            pass  # 检测失败不影响激活
         logger.info("[AntiHarass] 防骚扰插件已加载")
 
     async def terminate(self):
+        if self._standdown_task is not None and not self._standdown_task.done():
+            try:
+                if self._standdown_task is not asyncio.current_task():
+                    self._standdown_task.cancel()
+            except Exception:
+                pass
         if self._persist_task and not self._persist_task.done():
             self._persist_task.cancel()
             try:
@@ -161,25 +234,50 @@ class AntiHarassPlugin(BasePlugin):
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 pass
         # shutdown：若屏蔽名单有未落盘变更则最后同步写一次
-        if self._persist_dirty:
-            self._save_persist()
+        if self._persist_dirty and not self._standby:
+            await asyncio.to_thread(self._save_persist)
         logger.info("[AntiHarass] 防骚扰插件已终止")
 
     async def _prune_loop(self):
-        """回收 7 天无活动的额外信号计数（防历史会话无限增长）。"""
+        """每分钟清理过期屏蔽/上下文；每小时回收 7 天无活动额外信号计数。"""
+        tick = 0
         while True:
             try:
-                await asyncio.sleep(3600)
+                await asyncio.sleep(60)
+                tick += 1
                 now = time.time()
-                for sid in list(self._extra_counts.keys()):
-                    counts = self._extra_counts[sid]
-                    # 所有 kind 的最近时间戳都超过 7 天 → 回收
-                    recent = any(
-                        any(ts >= now - 7 * 24 * 3600 for ts, _ in q)
-                        for q in counts.values()
-                    )
-                    if not recent:
-                        self._extra_counts.pop(sid, None)
+                try:
+                    expired = self.harass.prune()
+                except Exception:
+                    expired = []
+                # ignore 上下文过期清理（防 _ignore_ctx 随会话数无限增长）
+                for k, exp in list(self._ignore_ctx.items()):
+                    if exp <= now:
+                        self._ignore_ctx.pop(k, None)
+                # 到期通知（notify_unblock）：按会话合并通知，跳过全局通配项
+                if expired and self.notify_unblock:
+                    groups = {}
+                    for s, uid, kind in expired:
+                        if not s or s == "*":
+                            continue
+                        groups.setdefault(s, []).append(f"{uid}:{kind}")
+                    for sid, items in groups.items():
+                        preview = ", ".join(items[:10])
+                        if len(items) > 10:
+                            preview += f" 等 {len(items)} 项"
+                        await self._send_notice(
+                            sid,
+                            f"[System: 屏蔽已到期并自动解除：{preview}。这些用户/类型将恢复进入对话。]"
+                        )
+                if tick % 60 == 0:
+                    for sid in list(self._extra_counts.keys()):
+                        counts = self._extra_counts[sid]
+                        recent = any(
+                            any(ts >= now - 7 * 24 * 3600 for ts, _ in q)
+                            for q in counts.values()
+                        )
+                        if not recent:
+                            self._extra_counts.pop(sid, None)
             except asyncio.CancelledError:
                 return
             except Exception:
@@ -192,31 +290,52 @@ class AntiHarassPlugin(BasePlugin):
             if self._persist_path and os.path.exists(self._persist_path):
                 with open(self._persist_path, "r", encoding="utf-8") as f:
                     data = json.load(f)
+                if not isinstance(data, dict):
+                    logger.warning("[AntiHarass] 持久化文件格式无效（非 dict），已忽略")
+                    return
                 now = time.time()
+                loaded = 0
                 for key, until in data.items():
-                    if until > now:
-                        parts = key.split("|")
-                        if len(parts) == 3:
-                            self.harass._ignored[(parts[0], parts[1], parts[2])] = until
-                logger.info(f"[AntiHarass] 已加载 {len(self.harass._ignored)} 条持久化屏蔽")
+                    try:
+                        until_f = float(until)
+                    except (TypeError, ValueError):
+                        continue
+                    if until_f <= now:
+                        continue
+                    parts = str(key).split("|")
+                    if len(parts) == 3:
+                        self.harass._ignored[(parts[0], parts[1], parts[2])] = until_f
+                        loaded += 1
+                logger.info(f"[AntiHarass] 已加载 {loaded} 条持久化屏蔽")
         except Exception as e:
             logger.warning(f"[AntiHarass] 加载持久化失败: {e}")
 
     def _save_persist(self):
+        tmp_path = None
         try:
             if not self._persist_path:
                 return
+            os.makedirs(os.path.dirname(self._persist_path), exist_ok=True)
             now = time.time()
             data = {}
-            for (sid, uid, kind), until in self.harass._ignored.items():
+            for (sid, uid, kind), until in list(self.harass._ignored.items()):
                 if until > now:
                     # 永久屏蔽（inf）转大数持久化（json 不支持 Infinity）
                     data[f"{sid}|{uid}|{kind}"] = until if until != float("inf") else now + 10 * 365 * 24 * 3600
-            with open(self._persist_path, "w", encoding="utf-8") as f:
+            tmp_path = f"{self._persist_path}.{os.getpid()}.{time.time_ns()}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp_path, self._persist_path)
+            tmp_path = None
             self._persist_dirty = False
         except Exception as e:
             logger.warning(f"[AntiHarass] 保存持久化失败: {e}")
+        finally:
+            if tmp_path:
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
 
     async def _persist_loop(self):
         while True:
@@ -234,6 +353,8 @@ class AntiHarassPlugin(BasePlugin):
 
     @on.im_message(priority=Priority.HIGH)
     async def handle_msg(self, event: KiraMessageEvent, *_):
+        if getattr(self, "_standby", False):
+            return
         sid = event.session.sid
         # === 系统事件/框架提醒不计骚扰：publish_notice 注入的提醒（is_notice=True，
         #     nickname="system"，群聊 user_id="unknown"/私聊=session id，is_mentioned=True）
@@ -252,7 +373,11 @@ class AntiHarassPlugin(BasePlugin):
             _uid = str(event.message.sender.user_id) if event.message.sender else "unknown"
             if self.harass.is_blocked(sid, _uid, time.time()):
                 logger.debug(f"[AntiHarass] 拉黑拦截: {sid} 用户 {_uid} 的消息不进 LLM")
-                event.discard()
+                try:
+                    if not event.discard(True):
+                        event.stop()
+                except Exception:
+                    event.discard()
                 return
         except Exception:
             pass
@@ -262,7 +387,11 @@ class AntiHarassPlugin(BasePlugin):
             if self._detect_kind(event) == "poke" and \
                self.harass.is_ignored(sid, _uid, "poke", time.time()):
                 logger.debug(f"[AntiHarass] poke屏蔽拦截: {sid} 用户 {_uid} 的戳一戳不进 LLM")
-                event.discard()
+                try:
+                    if not event.discard(True):
+                        event.stop()
+                except Exception:
+                    event.discard()
                 return
         except Exception:
             pass
@@ -292,7 +421,11 @@ class AntiHarassPlugin(BasePlugin):
                 _chain = list(getattr(getattr(event, "message", None), "chain", None) or [])
                 if not _chain:
                     logger.debug(f"[AntiHarass] 空通知事件忽略(无内容): {event.session.sid}")
-                    event.discard()
+                    try:
+                        if not event.discard(True):
+                            event.stop()
+                    except Exception:
+                        event.discard()
                     return
         except Exception:
             pass
@@ -309,13 +442,13 @@ class AntiHarassPlugin(BasePlugin):
         # bot_speech 仅群聊（私聊 bot 发言频率由自身主动逻辑控制，不构成骚扰信号）。
         _is_group = bool(getattr(event, "is_group_message", lambda: True)())
         if _is_group:
-            if self.detect_user_msgs and not self.harass.is_ignored(sid, user_id, "user_msgs", now):
+            if self.detect_user_msgs and not self.harass.is_whitelisted(sid, user_id) and not self.harass.is_ignored(sid, user_id, "user_msgs", now):
                 self._extra_counts[sid]["user_msgs"].append((now, user_id))
                 n = sum(1 for ts, u in self._extra_counts[sid]["user_msgs"] if ts >= now - self.user_msgs_window and u == user_id)
                 if n >= self.user_msgs_threshold:
                     self._extra_counts[sid]["user_msgs"].clear()
                     await self._send_notice(sid, self._build_extra_notice("user_msgs", user_id, n, self.user_msgs_window, self.user_msgs_threshold))
-            if self.detect_session_msgs and not self.harass.is_ignored(sid, user_id, "session_msgs", now):
+            if self.detect_session_msgs and not self.harass.is_whitelisted(sid, user_id) and not self.harass.is_ignored(sid, user_id, "session_msgs", now):
                 self._extra_counts[sid]["session_msgs"].append((now, user_id))
                 n = sum(1 for ts, _ in self._extra_counts[sid]["session_msgs"] if ts >= now - self.session_msgs_window)
                 if n >= self.session_msgs_threshold:
@@ -323,13 +456,13 @@ class AntiHarassPlugin(BasePlugin):
                     await self._send_notice(sid, self._build_extra_notice("session_msgs", user_id, n, self.session_msgs_window, self.session_msgs_threshold))
         else:
             # 私聊：独立开关（默认关），避免正常私聊被误判——用户开启后才统计
-            if self.dm_detect_user_msgs and not self.harass.is_ignored(sid, user_id, "user_msgs", now):
+            if self.dm_detect_user_msgs and not self.harass.is_whitelisted(sid, user_id) and not self.harass.is_ignored(sid, user_id, "user_msgs", now):
                 self._extra_counts[sid]["user_msgs"].append((now, user_id))
                 n = sum(1 for ts, u in self._extra_counts[sid]["user_msgs"] if ts >= now - self.dm_user_msgs_window and u == user_id)
                 if n >= self.dm_user_msgs_threshold:
                     self._extra_counts[sid]["user_msgs"].clear()
                     await self._send_notice(sid, self._build_extra_notice("user_msgs", user_id, n, self.dm_user_msgs_window, self.dm_user_msgs_threshold))
-            if self.dm_detect_session_msgs and not self.harass.is_ignored(sid, user_id, "session_msgs", now):
+            if self.dm_detect_session_msgs and not self.harass.is_whitelisted(sid, user_id) and not self.harass.is_ignored(sid, user_id, "session_msgs", now):
                 self._extra_counts[sid]["session_msgs"].append((now, user_id))
                 n = sum(1 for ts, _ in self._extra_counts[sid]["session_msgs"] if ts >= now - self.dm_session_msgs_window)
                 if n >= self.dm_session_msgs_threshold:
@@ -338,20 +471,30 @@ class AntiHarassPlugin(BasePlugin):
 
     @on.llm_response(priority=Priority.HIGH)
     async def on_llm_response(self, event: KiraMessageBatchEvent, resp, *_):
-        # 记录本次 LLM 回复所属会话（ignore tag 处理器用）。
-        # 必须在最终文本回复时写：框架 tag 处理器无 event 上下文，_last_ignore_sid
-        # 是唯一通道。写入已把竞态窗口缩到最小（on_llm_response 返回后框架才解析
-        # XML 执行 tag，多会话并发回复时可能被覆盖，已知限制）。
-        if getattr(resp, "tool_calls", None):
+        if getattr(self, "_standby", False):
             return
+        sid = None
         try:
             sid = str(event.sid)
         except Exception:
             sid = None
+        # 必须在每一步（含 tool_calls 中间步）设置 contextvar：tag 处理器沿任务链读取
+        # 当前响应会话；否则继承旧 sid 会把 ignore 作用到错误会话。
         if sid:
-            # sid 维度记录（防多会话并发回复互相覆盖）：条目 300s 过期
-            self._ignore_ctx[sid] = time.time() + 300
-            self._last_ignore_sid = sid  # 兼容保留
+            try:
+                _RESP_SID.set(sid)
+            except Exception:
+                pass
+        if getattr(resp, "tool_calls", None):
+            return
+        if sid:
+            now = time.time()
+            if len(self._ignore_ctx) > 512:
+                for k, exp in list(self._ignore_ctx.items()):
+                    if exp <= now:
+                        self._ignore_ctx.pop(k, None)
+            self._ignore_ctx[sid] = now + 300
+            self._last_ignore_sid = sid
 
     def _consume_ignore_sid(self, sid: Optional[str]) -> Optional[str]:
         """从 _ignore_ctx 解析 ignore tag 应作用的会话：
@@ -374,6 +517,8 @@ class AntiHarassPlugin(BasePlugin):
 
     @on.llm_request(priority=Priority.HIGH)
     async def on_llm_request(self, event: KiraMessageBatchEvent, req: LLMRequest, *_):
+        if getattr(self, "_standby", False):
+            return
         # 动态工期说明：manage_ignore 的 duration 默认值取自当前配置（不写死）
         self._update_tool_hint(req)
         # 主动屏蔽工具开关：关闭时从 tool_set 移除 manage_ignore（bot 不再能主动屏蔽）
@@ -427,12 +572,19 @@ class AntiHarassPlugin(BasePlugin):
             logger.debug(f"[AntiHarass] 已从 tool_set 移除工具: {to_remove}")
 
     @on.message_sent(priority=Priority.LOW)
-    async def on_message_sent(self, event, *_, **__):
+    async def on_message_sent(self, event, action=None, result=None, *_):
+        if getattr(self, "_standby", False):
+            return
         if not self.detect_bot_speech:
+            return
+        # 失败发送不计入 bot 发言条数（3.5.2 result.ok）
+        if result is not None and not bool(getattr(result, "ok", True)):
             return
         try:
             sid = str(event.session.sid)
         except Exception:
+            return
+        if self.harass.is_whitelisted(sid):
             return
         now = time.time()
         if not self.harass.is_ignored(sid, "bot", "bot_speech", now):
@@ -535,8 +687,10 @@ class AntiHarassPlugin(BasePlugin):
 
     # ---- XML tag ----
 
-    @register.tag(name="ignore", description="拉黑用户：屏蔽后该用户/会话的所有消息不再进入（含戳一戳/at/关键词/引用/刷屏）。输出 <ignore>user|duration:N</ignore> 拉黑目标用户，<ignore>all|duration:N</ignore> 拉黑所有用户，<ignore>user|type:poke|duration:N</ignore> 只屏蔽戳一戳（其他形式正常），<ignore>none</ignore> 不屏蔽。duration 为秒，留空用默认值，-1 表示永久（未设最大时长限制时；有上限则按最大允许值）。")
+    @register.tag(name="ignore", description="拉黑用户：屏蔽后该用户/会话的所有消息不再进入（含戳一戳/at/关键词/引用/刷屏）。输出 <ignore>user|duration:N</ignore> 拉黑目标用户，<ignore>all|duration:N</ignore> 拉黑所有用户，<ignore>user|type:poke|duration:N</ignore> 只屏蔽戳一戳（其他形式正常），<ignore>none</ignore> 不屏蔽。duration 为秒，留空用默认值，-1 表示永久（未设最大时长限制时；有上限则按最大允许值）。", parent=None)
     async def handle_ignore(self, value: str, **kwargs) -> list:
+        if getattr(self, "_standby", False):
+            return []
         value = (value or "").strip()
         if not value or value.lower() == "none":
             return []
@@ -561,10 +715,14 @@ class AntiHarassPlugin(BasePlugin):
                     duration = int(p.split(":", 1)[1])
                 except (ValueError, IndexError):
                     duration = 0
-        # 消费：上下文 sid 优先（须命中未过期记录），否则按 _ignore_ctx 唯一存活条目回退
+        # 消费：上下文 sid 优先（须命中未过期记录）；上下文缺失/不匹配时仅当
+        # _ignore_ctx 唯一存活时才回退，绝不猜已被覆盖的 _last_ignore_sid
         sid_ctx = _RESP_SID.get()
-        sid = sid_ctx if sid_ctx and sid_ctx in self._ignore_ctx else self._consume_ignore_sid(self._last_ignore_sid)
+        sid = sid_ctx if sid_ctx and sid_ctx in self._ignore_ctx else self._consume_ignore_sid(None)
         if sid is None:
+            return []
+        if kind != "all" and kind not in ALL_KINDS:
+            logger.warning(f"[AntiHarass] 未知 type 参数，忽略该 ignore 标签: {kind!r}")
             return []
         # 固定时长优先；-1 = 永久屏蔽（透传）；0/空 = 用默认时长
         if self.fixed_duration > 0:
@@ -578,18 +736,18 @@ class AntiHarassPlugin(BasePlugin):
         uid = "*" if target == "all" else (target[5:] if target.startswith("user:") else target)
         # kind=all 时展开全部 7 类（4 核心 + 3 额外信号，与 apply_ignore/unblock 一致）——拉黑语义：all 含 poke
         kinds = ALL_KINDS if kind == "all" else (kind,)
-        for k in kinds:
-            if uid == "*":
-                self.harass.apply_ignore(sid, "*", k, duration)
-            elif uid and uid != "user":
-                self.harass.apply_ignore(sid, uid, k, duration)
-            else:
-                # user 无具体 ID：反查最近触发者
-                last_uid = self.harass._last_trigger_user(sid, k)
-                if last_uid:
+        if uid == "user" or not uid:
+            # 无具体 user ID：先定位唯一/最近触发者，再对该用户应用全部 kinds
+            # （旧实现按每种 kind 各自反查，可能一次误拉黑多个用户）
+            last_uid = self.harass._last_trigger_user(sid, "all" if kind == "all" else kind)
+            if last_uid:
+                for k in kinds:
                     self.harass.apply_ignore(sid, last_uid, k, duration)
-                else:
-                    logger.warning(f"[AntiHarass] 无法确定目标用户，未屏蔽: {sid} {k}")
+            else:
+                logger.warning(f"[AntiHarass] 无法确定目标用户，未屏蔽: {sid} {kind}")
+        else:
+            for k in kinds:
+                self.harass.apply_ignore(sid, uid, k, duration)
         logger.info(f"[AntiHarass] 屏蔽: {uid} {kind} {duration}s")
         return []
 
@@ -617,10 +775,18 @@ class AntiHarassPlugin(BasePlugin):
     )
     async def manage_ignore(self, event, action: str, target_type: str, target_id: str = "",
                             block_type: str = "all", duration: int = 0) -> str:
+        if getattr(self, "_standby", False):
+            return "S/Z 新版聊天插件已接管防骚扰功能，本插件待命中"
         try:
             sid = str(event.session.sid)
         except Exception:
             sid = str(getattr(event, "sid", ""))
+        if action not in ("block", "unblock", "list"):
+            return f"未知 action: {action}"
+        if block_type not in ("poke", "all"):
+            return "block_type 仅支持 poke / all"
+        if target_type not in ("user", "session", "all"):
+            return f"未知 target_type: {target_type}"
         if action == "list":
             return self.harass.list_ignored(sid)
         if action == "unblock":
@@ -633,6 +799,8 @@ class AntiHarassPlugin(BasePlugin):
                 result = f"已解除会话 {sid} 的屏蔽（{n} 条）" if n else "未找到该会话的屏蔽"
                 logger.info(f"[AntiHarass] 解除屏蔽(工具): session {sid} {block_type} → {result}")
                 return result
+            if not str(target_id or "").strip():
+                return "请提供 target_id"
             result = self.harass.unblock(sid, target_id, block_type)
             logger.info(f"[AntiHarass] 解除屏蔽(工具): {target_type} {target_id} {block_type} → {result}")
             return result
@@ -654,6 +822,8 @@ class AntiHarassPlugin(BasePlugin):
             result = self.harass.apply_ignore(sid, "*", block_type, duration)
             logger.info(f"[AntiHarass] 屏蔽(工具): session {sid} {block_type} {duration}s → {result}")
             return result
+        if not str(target_id or "").strip():
+            return "请提供 target_id"
         result = self.harass.apply_ignore(sid, target_id, block_type, duration)
         logger.info(f"[AntiHarass] 屏蔽(工具): user {target_id} {block_type} {duration}s → {result}")
         return result
