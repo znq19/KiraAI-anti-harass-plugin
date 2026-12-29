@@ -1,4 +1,4 @@
-# KiraAI_anti_harass_plugin/防骚扰 v1.1.5
+# KiraAI_anti_harass_plugin/防骚扰 v1.1.6
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_anti_harass_plugin)
 
@@ -96,6 +96,10 @@ manage_ignore(action="block", target_type="user", target_id="123456", block_type
 
 <details>
 <summary>更新日志</summary>
+
+### v1.1.6
+
+- **通知触发日志**：骚扰 / 额外信号 / 到期解除等通知生成并挂起时打一条 INFO（`[AntiHarass] 通知已触发并挂起 session=... kind=... trigger=N（不唤醒，随下次真实批次注入）`），让用户知道触发了但不会唤醒 LLM。
 
 ### v1.1.5
 
