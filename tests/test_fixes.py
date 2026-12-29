@@ -278,3 +278,81 @@ def test_mutual_exclusion_detects_sz():
     plugin = AntiHarassPlugin(ctx, {})
     active = asyncio.run(plugin._active_sz_chat_ids())
     assert active == ["sustained-chat"]
+
+# ---- v1.1.5 通知批次绑定（不唤醒 / 不占批次条数） ----
+
+def test_notice_no_publish_and_batch_injection():
+    plugin = make_plugin()
+    published = []
+
+    async def _pub(**kw):
+        published.append(kw)
+
+    plugin.ctx.publish_notice = _pub
+
+    async def _go():
+        await plugin._send_notice("s1", "batch notice", keys=("m:1",), kind="user_msgs")
+        assert published == [], "通知不应 publish_notice 唤醒"
+        req_bad = SimpleNamespace(user_prompt=[], tool_set=None)
+        ev_bad = SimpleNamespace(sid="s1", messages=[SimpleNamespace(message_id="2")])
+        await plugin.on_llm_request(ev_bad, req_bad)
+        assert req_bad.user_prompt == [], "批次不包含触发消息时不应注入"
+        await plugin._send_notice("s1", "batch notice", keys=("m:1",), kind="user_msgs")
+        req_ok = SimpleNamespace(user_prompt=[], tool_set=None)
+        ev_ok = SimpleNamespace(sid="s1", messages=[SimpleNamespace(message_id="1")])
+        await plugin.on_llm_request(ev_ok, req_ok)
+        assert len(req_ok.user_prompt) == 1
+        assert req_ok.user_prompt[0].content == "batch notice"
+        assert published == []
+
+    asyncio.run(_go())
+
+def test_notice_session_state_without_trigger():
+    plugin = make_plugin()
+    async def _go():
+        await plugin._send_notice("s1", "bot_speech notice", keys=(), kind="bot_speech",
+                                  ttl=plugin.NOTICE_SESSION_TTL)
+        req = SimpleNamespace(user_prompt=[], tool_set=None)
+        ev = SimpleNamespace(sid="s1", messages=[SimpleNamespace(message_id="9")])
+        await plugin.on_llm_request(ev, req)
+        assert len(req.user_prompt) == 1 and req.user_prompt[0].content == "bot_speech notice"
+    asyncio.run(_go())
+
+def test_notice_ensure_reinject_after_rebuild():
+    plugin = make_plugin()
+    async def _go():
+        await plugin._send_notice("s1", "ensure notice", keys=("m:1",), kind="user_msgs")
+        req = SimpleNamespace(user_prompt=[], tool_set=None)
+        ev = SimpleNamespace(sid="s1", messages=[SimpleNamespace(message_id="1")])
+        await plugin.on_llm_request(ev, req)
+        assert len(req.user_prompt) == 1
+        # 模拟 KSM/CC 重建 user_prompt
+        req.user_prompt = []
+        plugin._ensure_notice(req)
+        assert len(req.user_prompt) == 1 and req.user_prompt[0].content == "ensure notice"
+    asyncio.run(_go())
+
+def test_poke_notice_batch_scoped():
+    ctx = SimpleNamespace(get_plugin_data_dir=lambda: tempfile.mkdtemp())
+    cfg = {"section_detect": {"detect_poke": True},
+           "section_thresholds": {"poke_threshold": 1, "poke_window_seconds": 60}}
+    plugin = AntiHarassPlugin(ctx, cfg)
+    ev = make_event(uid="u1", nick="alice", is_notice=True, mid="None",
+                    text="[Poke 用户u1戳了你]",
+                    raw={"notice_type": "notify", "sub_type": "poke"})
+    asyncio.run(plugin.handle_msg(ev))
+    pending = plugin._pending_notices.get("s1", [])
+    assert len(pending) == 1 and pending[0]["kind"] == "harass"
+    assert pending[0]["keys"] and pending[0]["keys"][0].startswith("o:")
+    req = SimpleNamespace(user_prompt=[], tool_set=None)
+    batch = SimpleNamespace(sid="s1", messages=[ev.message])
+    asyncio.run(plugin.on_llm_request(batch, req))
+    assert len(req.user_prompt) == 1 and "poke" in req.user_prompt[0].content.lower()
+
+def test_bot_speech_ignores_dm():
+    plugin = make_plugin()
+    plugin.detect_bot_speech = True
+    plugin.bot_speech_threshold = 1
+    ev = SimpleNamespace(session=SimpleNamespace(sid="dm1"), is_group_message=lambda: False)
+    asyncio.run(plugin.on_message_sent(ev, None, SimpleNamespace(ok=True)))
+    assert len(plugin._extra_counts.get("dm1", {}).get("bot_speech", [])) == 0

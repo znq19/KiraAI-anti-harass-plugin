@@ -1,4 +1,4 @@
-# KiraAI_anti_harass_plugin/防骚扰 v1.1.4
+# KiraAI_anti_harass_plugin/防骚扰 v1.1.5
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_anti_harass_plugin)
 
@@ -32,7 +32,7 @@
 
 每个信号都有独立的**窗口时长**、**次数阈值**、**累计范围**（`per_user` 按单用户 / `all` 按会话）可配置。
 
-检测到信号后，通过 **System 通知** 告知 bot，由 bot 决定是否屏蔽。
+检测到信号后，通知进入 pending 队列，**随下一次真实 LLM 请求注入 user_prompt**（不 publish_notice、不唤醒、不占批次消息条数、不出现在 QQ），由 bot 决定是否屏蔽。
 
 ---
 
@@ -90,12 +90,19 @@ manage_ignore(action="block", target_type="user", target_id="123456", block_type
 
 ## 📝 版本信息
 
-- 当前版本：v1.1.4
+- 当前版本：v1.1.5
 - 兼容 KiraAI：v2.29.6+
 - 作者：znq19
 
 <details>
 <summary>更新日志</summary>
+
+### v1.1.5
+
+- **防骚扰通知不再成为额外唤醒**：移除 `_send_notice` 的 `publish_notice(is_mentioned=True)`；通知只入 per-session pending 队列，随下一次真实 LLM 请求通过 `on_llm_request` 注入 `req.user_prompt`（`persist=False, render_template=False`），不产生 IM 事件、不出现在 QQ、不占批次消息条数、不落库。
+- **通知按批次搭车**：核心骚扰（poke/at/keyword/reply）绑定触发消息 key；`user_msgs` / `session_msgs` 在阈值触发时收集窗口内消息 key；仅当当前 flush 批次仍包含触发消息时才注入，不在批次里就丢弃。
+- **会话状态通知**：`bot_speech` 与 `notify_unblock` 无触发消息，使用 5 分钟短 TTL；仍不唤醒。pending 上限 32/会话、过期清理；注入失败按原对象回队保留触发 key；新增 `-90` `ensure_notice` 低位复核，防 KSM/CC 重建 `user_prompt` 后丢失。
+- 版本 1.1.4 → 1.1.5
 
 ### v1.1.4
 - **兼容 KiraAI 3.5.2**：`<ignore>` 标签改为 root 注册（根级与 `<msg>` 内两种写法均可执行；此前根级写法会被框架忽略导致屏蔽不生效）；`on_llm_response` 正确设置 `_RESP_SID` contextvar，跨会话 ignore 定位在真实并发回复下生效（回退只允许唯一存活候选，不再依赖会被覆盖的 `_last_ignore_sid`）。
