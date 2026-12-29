@@ -28,6 +28,10 @@ from core.chat.message_utils import KiraMessageEvent, KiraMessageBatchEvent
 from core.provider import LLMRequest
 from core.chat.message_elements import Text, Reply
 try:
+    from core.prompt_manager import Prompt as _Prompt
+except Exception:
+    _Prompt = None
+try:
     from core.chat import MessageChain
 except Exception:
     MessageChain = None
@@ -61,6 +65,8 @@ class AntiHarassPlugin(BasePlugin):
         # S/Z 新版聊天插件已内置同款防骚扰：检测到其启用时本插件待命/自动停用
         self._standby = False
         self._standdown_task: Optional[asyncio.Task] = None
+        # 待注入通知：sid -> list[dict]；只在真实 LLM 请求时注入，不 publish_notice
+        self._pending_notices: dict[str, list] = defaultdict(list)
 
     def _load_config(self, cfg: dict) -> None:
         # schema 是 section 结构（section_detect/section_thresholds/section_ignore）
@@ -132,6 +138,105 @@ class AntiHarassPlugin(BasePlugin):
             return bool(en)
         except Exception:
             return False
+
+    NOTICE_MAX_PENDING = 32
+    NOTICE_MAX_AGE = 1800.0
+    NOTICE_SESSION_TTL = 300.0
+
+    @staticmethod
+    def _notice_key(message) -> str:
+        mid = getattr(message, "message_id", None)
+        if mid is not None and str(mid).strip().lower() not in ("", "none", "null"):
+            return f"m:{mid}"
+        return f"o:{id(message)}"
+
+    def _queue_notice(self, sid: str, text: str, keys=None, kind: str = "", ttl: float = 0.0) -> None:
+        keys = tuple(str(k) for k in (keys or ()) if k)
+        if not ttl:
+            ttl = self.NOTICE_SESSION_TTL if not keys else self.NOTICE_MAX_AGE
+        items = self._pending_notices[sid]
+        items.append({"text": text, "keys": keys, "kind": kind,
+                      "created": time.time(), "ttl": float(ttl)})
+        if len(items) > self.NOTICE_MAX_PENDING:
+            del items[:-self.NOTICE_MAX_PENDING]
+
+    def _requeue_notices(self, sid: str, items) -> None:
+        if not items:
+            return
+        cur = self._pending_notices[sid]
+        for item in items:
+            cur.append(item)
+        if len(cur) > self.NOTICE_MAX_PENDING:
+            del cur[:-self.NOTICE_MAX_PENDING]
+
+    def _drain_notices(self, sid: str, batch_keys) -> list:
+        items = self._pending_notices.pop(sid, [])
+        now = time.time()
+        keys_set = set(batch_keys or ())
+        out = []
+        for item in items:
+            try:
+                if now - float(item.get("created", 0)) > float(item.get("ttl", self.NOTICE_MAX_AGE)):
+                    continue
+                tk = item.get("keys") or ()
+                if tk:
+                    if not keys_set or not (set(tk) & keys_set):
+                        continue
+                out.append(item)
+            except Exception:
+                continue
+        return out
+
+    def _prune_notices(self, now: float = None) -> None:
+        now = time.time() if now is None else now
+        for sid in list(self._pending_notices.keys()):
+            keep = []
+            for item in self._pending_notices.get(sid) or []:
+                try:
+                    if now - float(item.get("created", 0)) <= float(item.get("ttl", self.NOTICE_MAX_AGE)):
+                        keep.append(item)
+                except Exception:
+                    pass
+            if keep:
+                self._pending_notices[sid] = keep[-self.NOTICE_MAX_PENDING:]
+            else:
+                self._pending_notices.pop(sid, None)
+
+    def _inject_notice(self, req, text: str) -> bool:
+        try:
+            prompts = getattr(req, "user_prompt", None)
+            if prompts is None:
+                return False
+            if _Prompt is not None:
+                prompt = _Prompt(text, name="anti_harass_notice", source="system",
+                                 render_template=False, persist=False)
+            else:
+                prompt = type("_NP", (), {
+                    "name": "anti_harass_notice", "source": "system", "content": text,
+                    "persist": False, "render_template": False,
+                    "to_string": lambda s: (s.content or "") + "\n",
+                })()
+            prompts.insert(0, prompt)
+            try:
+                setattr(req, "_anti_harass_notice_text", text)
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
+
+    def _ensure_notice(self, req) -> None:
+        text = getattr(req, "_anti_harass_notice_text", None)
+        if not text:
+            return
+        try:
+            for p in getattr(req, "user_prompt", []) or []:
+                if getattr(p, "content", None) == text:
+                    return
+        except Exception:
+            return
+        if not self._inject_notice(req, text):
+            logger.warning("[AntiHarass] 通知复核补注入失败（本轮通知丢失）")
 
     async def _active_sz_chat_ids(self) -> list:
         """检测当前启用的 S/Z 新版聊天插件（内置同款防骚扰，需互斥）。"""
@@ -233,6 +338,10 @@ class AntiHarassPlugin(BasePlugin):
                 await asyncio.wait_for(self._prune_task, timeout=3.0)
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 pass
+        try:
+            self._pending_notices.clear()
+        except Exception:
+            pass
         # shutdown：若屏蔽名单有未落盘变更则最后同步写一次
         if self._persist_dirty and not self._standby:
             await asyncio.to_thread(self._save_persist)
@@ -254,6 +363,7 @@ class AntiHarassPlugin(BasePlugin):
                 for k, exp in list(self._ignore_ctx.items()):
                     if exp <= now:
                         self._ignore_ctx.pop(k, None)
+                self._prune_notices(now)
                 # 到期通知（notify_unblock）：按会话合并通知，跳过全局通配项
                 if expired and self.notify_unblock:
                     groups = {}
@@ -267,13 +377,14 @@ class AntiHarassPlugin(BasePlugin):
                             preview += f" 等 {len(items)} 项"
                         await self._send_notice(
                             sid,
-                            f"[System: 屏蔽已到期并自动解除：{preview}。这些用户/类型将恢复进入对话。]"
+                            f"[System: 屏蔽已到期并自动解除：{preview}。这些用户/类型将恢复进入对话。]",
+                            keys=(), kind="unblock", ttl=self.NOTICE_SESSION_TTL,
                         )
                 if tick % 60 == 0:
                     for sid in list(self._extra_counts.keys()):
                         counts = self._extra_counts[sid]
                         recent = any(
-                            any(ts >= now - 7 * 24 * 3600 for ts, _ in q)
+                            any(ts >= now - 7 * 24 * 3600 for ts, *_ in q)
                             for q in counts.values()
                         )
                         if not recent:
@@ -410,6 +521,7 @@ class AntiHarassPlugin(BasePlugin):
             event._wake_source = "at"
         now = time.time()
         user_id = str(event.message.sender.user_id) if event.message.sender else "unknown"
+        current_key = self._notice_key(event.message)
 
         # 核心检测（戳/at/关键词/引用）
         # === 空通知事件过滤：QQ 戳一戳别人等系统通知（message_id=None、零内容元素）。
@@ -434,7 +546,7 @@ class AntiHarassPlugin(BasePlugin):
         if kind:
             notice = self.harass.check(sid, kind, user_id, now)
             if notice:
-                await self._send_notice(sid, notice)
+                await self._send_notice(sid, notice, keys=(current_key,), kind="harass")
 
         # 额外信号（user_msgs/session_msgs 群聊与私聊都可检测，各自独立开关/参数：
         # 群聊走 detect_user_msgs/session_msgs + user/session_msgs_* 参数；
@@ -443,31 +555,39 @@ class AntiHarassPlugin(BasePlugin):
         _is_group = bool(getattr(event, "is_group_message", lambda: True)())
         if _is_group:
             if self.detect_user_msgs and not self.harass.is_whitelisted(sid, user_id) and not self.harass.is_ignored(sid, user_id, "user_msgs", now):
-                self._extra_counts[sid]["user_msgs"].append((now, user_id))
-                n = sum(1 for ts, u in self._extra_counts[sid]["user_msgs"] if ts >= now - self.user_msgs_window and u == user_id)
+                dq = self._extra_counts[sid]["user_msgs"]
+                dq.append((now, user_id, current_key))
+                n = sum(1 for ts, u, _k in dq if ts >= now - self.user_msgs_window and u == user_id)
                 if n >= self.user_msgs_threshold:
-                    self._extra_counts[sid]["user_msgs"].clear()
-                    await self._send_notice(sid, self._build_extra_notice("user_msgs", user_id, n, self.user_msgs_window, self.user_msgs_threshold))
+                    keys = tuple({k for ts, u, k in dq if ts >= now - self.user_msgs_window and u == user_id})
+                    dq.clear()
+                    await self._send_notice(sid, self._build_extra_notice("user_msgs", user_id, n, self.user_msgs_window, self.user_msgs_threshold), keys=keys, kind="user_msgs")
             if self.detect_session_msgs and not self.harass.is_whitelisted(sid, user_id) and not self.harass.is_ignored(sid, user_id, "session_msgs", now):
-                self._extra_counts[sid]["session_msgs"].append((now, user_id))
-                n = sum(1 for ts, _ in self._extra_counts[sid]["session_msgs"] if ts >= now - self.session_msgs_window)
+                dq = self._extra_counts[sid]["session_msgs"]
+                dq.append((now, user_id, current_key))
+                n = sum(1 for ts, _u, _k in dq if ts >= now - self.session_msgs_window)
                 if n >= self.session_msgs_threshold:
-                    self._extra_counts[sid]["session_msgs"].clear()
-                    await self._send_notice(sid, self._build_extra_notice("session_msgs", user_id, n, self.session_msgs_window, self.session_msgs_threshold))
+                    keys = tuple({k for ts, _u, k in dq if ts >= now - self.session_msgs_window})
+                    dq.clear()
+                    await self._send_notice(sid, self._build_extra_notice("session_msgs", user_id, n, self.session_msgs_window, self.session_msgs_threshold), keys=keys, kind="session_msgs")
         else:
             # 私聊：独立开关（默认关），避免正常私聊被误判——用户开启后才统计
             if self.dm_detect_user_msgs and not self.harass.is_whitelisted(sid, user_id) and not self.harass.is_ignored(sid, user_id, "user_msgs", now):
-                self._extra_counts[sid]["user_msgs"].append((now, user_id))
-                n = sum(1 for ts, u in self._extra_counts[sid]["user_msgs"] if ts >= now - self.dm_user_msgs_window and u == user_id)
+                dq = self._extra_counts[sid]["user_msgs"]
+                dq.append((now, user_id, current_key))
+                n = sum(1 for ts, u, _k in dq if ts >= now - self.dm_user_msgs_window and u == user_id)
                 if n >= self.dm_user_msgs_threshold:
-                    self._extra_counts[sid]["user_msgs"].clear()
-                    await self._send_notice(sid, self._build_extra_notice("user_msgs", user_id, n, self.dm_user_msgs_window, self.dm_user_msgs_threshold))
+                    keys = tuple({k for ts, u, k in dq if ts >= now - self.dm_user_msgs_window and u == user_id})
+                    dq.clear()
+                    await self._send_notice(sid, self._build_extra_notice("user_msgs", user_id, n, self.dm_user_msgs_window, self.dm_user_msgs_threshold), keys=keys, kind="user_msgs")
             if self.dm_detect_session_msgs and not self.harass.is_whitelisted(sid, user_id) and not self.harass.is_ignored(sid, user_id, "session_msgs", now):
-                self._extra_counts[sid]["session_msgs"].append((now, user_id))
-                n = sum(1 for ts, _ in self._extra_counts[sid]["session_msgs"] if ts >= now - self.dm_session_msgs_window)
+                dq = self._extra_counts[sid]["session_msgs"]
+                dq.append((now, user_id, current_key))
+                n = sum(1 for ts, _u, _k in dq if ts >= now - self.dm_session_msgs_window)
                 if n >= self.dm_session_msgs_threshold:
-                    self._extra_counts[sid]["session_msgs"].clear()
-                    await self._send_notice(sid, self._build_extra_notice("session_msgs", user_id, n, self.dm_session_msgs_window, self.dm_session_msgs_threshold))
+                    keys = tuple({k for ts, _u, k in dq if ts >= now - self.dm_session_msgs_window})
+                    dq.clear()
+                    await self._send_notice(sid, self._build_extra_notice("session_msgs", user_id, n, self.dm_session_msgs_window, self.dm_session_msgs_threshold), keys=keys, kind="session_msgs")
 
     @on.llm_response(priority=Priority.HIGH)
     async def on_llm_response(self, event: KiraMessageBatchEvent, resp, *_):
@@ -519,12 +639,34 @@ class AntiHarassPlugin(BasePlugin):
     async def on_llm_request(self, event: KiraMessageBatchEvent, req: LLMRequest, *_):
         if getattr(self, "_standby", False):
             return
+        # 通知只随真实 LLM 请求注入；不 publish_notice / 不产生额外唤醒
+        try:
+            sid = getattr(event, "sid", None) or getattr(getattr(event, "session", None), "sid", None)
+            if sid is not None:
+                sid = str(sid)
+                batch_keys = {self._notice_key(m) for m in (getattr(event, "messages", None) or [])}
+                items = self._drain_notices(sid, batch_keys)
+                if items:
+                    text = "\n".join(n.get("text", "") for n in items if n.get("text"))
+                    if not self._inject_notice(req, text):
+                        self._requeue_notices(sid, items)
+        except Exception:
+            logger.exception("[AntiHarass] 通知注入异常（已自捕获）")
         # 动态工期说明：manage_ignore 的 duration 默认值取自当前配置（不写死）
         self._update_tool_hint(req)
         # 主动屏蔽工具开关：关闭时从 tool_set 移除 manage_ignore（bot 不再能主动屏蔽）
         if not self.enable_manage_ignore:
             self._filter_tools(req.tool_set, ["manage_ignore"], "exact")
             logger.debug("[AntiHarass] manage_ignore 工具已禁用（enable_manage_ignore=false）")
+
+    @on.llm_request(priority=-90)
+    async def ensure_notice(self, event: KiraMessageBatchEvent, req: LLMRequest, *_):
+        if getattr(self, "_standby", False):
+            return
+        try:
+            self._ensure_notice(req)
+        except Exception:
+            pass
 
     def _update_tool_hint(self, req):
         """动态更新 manage_ignore 工具描述：把 duration 默认时长从配置读出（不写死）。
@@ -577,6 +719,9 @@ class AntiHarassPlugin(BasePlugin):
             return
         if not self.detect_bot_speech:
             return
+        # bot_speech 仅群聊：私聊 bot 发言频率由自身主动逻辑控制，不构成骚扰信号
+        if not getattr(event, "is_group_message", lambda: True)():
+            return
         # 失败发送不计入 bot 发言条数（3.5.2 result.ok）
         if result is not None and not bool(getattr(result, "ok", True)):
             return
@@ -588,11 +733,11 @@ class AntiHarassPlugin(BasePlugin):
             return
         now = time.time()
         if not self.harass.is_ignored(sid, "bot", "bot_speech", now):
-            self._extra_counts[sid]["bot_speech"].append((now, "bot"))
-            n = sum(1 for ts, _ in self._extra_counts[sid]["bot_speech"] if ts >= now - self.bot_speech_window)
+            self._extra_counts[sid]["bot_speech"].append((now, "bot", ""))
+            n = sum(1 for ts, _u, _k in self._extra_counts[sid]["bot_speech"] if ts >= now - self.bot_speech_window)
             if n >= self.bot_speech_threshold:
                 self._extra_counts[sid]["bot_speech"].clear()
-                await self._send_notice(sid, self._build_extra_notice("bot_speech", "bot", n, self.bot_speech_window, self.bot_speech_threshold))
+                await self._send_notice(sid, self._build_extra_notice("bot_speech", "bot", n, self.bot_speech_window, self.bot_speech_threshold), keys=(), kind="bot_speech", ttl=self.NOTICE_SESSION_TTL)
 
     def _is_system_event(self, event) -> bool:
         """判定框架系统事件/提醒（publish_notice 注入、system_ 触发的主动消息）。
@@ -675,15 +820,9 @@ class AntiHarassPlugin(BasePlugin):
             f"or <ignore>none</ignore> to do nothing. Ignore lasts {dur}s (max allowed).]"
         )
 
-    async def _send_notice(self, sid: str, text: str):
-        try:
-            if MessageChain is None:
-                logger.warning(f"[AntiHarass] 通知发送跳过（框架模块不可用）: {sid}")
-                return
-            chain = MessageChain([Text(text)])
-            await self.ctx.publish_notice(session=sid, chain=chain, is_mentioned=True)
-        except Exception as e:
-            logger.warning(f"[AntiHarass] 通知发送失败: {e}")
+    async def _send_notice(self, sid: str, text: str, keys=None, kind: str = "", ttl: float = 0.0):
+        """只入 pending 队列；由下一次真实 on_llm_request 注入，不 publish_notice。"""
+        self._queue_notice(sid, text, keys=keys, kind=kind, ttl=ttl)
 
     # ---- XML tag ----
 
