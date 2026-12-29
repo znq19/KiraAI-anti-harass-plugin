@@ -822,6 +822,14 @@ class AntiHarassPlugin(BasePlugin):
 
     async def _send_notice(self, sid: str, text: str, keys=None, kind: str = "", ttl: float = 0.0):
         """只入 pending 队列；由下一次真实 on_llm_request 注入，不 publish_notice。"""
+        try:
+            _preview = str(text).replace("\n", " ")[:160]
+            logger.info(
+                f"[AntiHarass] 通知已触发并挂起 session={sid} kind={kind or 'notice'} "
+                f"trigger={len(keys or ())}（不唤醒，随下次真实批次注入）: {_preview}"
+            )
+        except Exception:
+            pass
         self._queue_notice(sid, text, keys=keys, kind=kind, ttl=ttl)
 
     # ---- XML tag ----
